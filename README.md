@@ -3,7 +3,8 @@ A bridge connects openssh-portable and GnuPG on Windows.
 
 A fork of BusyJay's gpg-bridge at : https://github.com/BusyJay/gpg-bridge
 
-This version simplifies the codebase by removing the support for `--ssh`.
+This version drops the PuTTY and named pipe based `--ssh` of the original, and bridges GnuPG's own
+ssh socket instead.
 
 ## Usage
 
@@ -39,6 +40,27 @@ This version simplifies the codebase by removing the support for `--ssh`.
     shared machine, can reach your agent's extra socket through the bridge.
 
 Now you are all set, requests to gpg agent on remote should be able to forward to your local.
+
+## Forwarding the ssh agent
+
+`--ssh` bridges gpg-agent's ssh socket (`gpgconf --list-dirs agent-ssh-socket`) the same way, alone or
+next to `--extra`. Neither `enable-putty-support` nor `enable-win32-openssh-support` is needed, so
+Windows' own ssh-agent pipe stays untouched.
+
+```
+RemoteForward <ssh_socket_on_remote_box>  127.0.0.1:4322
+```
+
+```
+~/.cargo/bin/gpg-bridge --extra 127.0.0.1:4321 --ssh 127.0.0.1:4322
+```
+
+Then point `SSH_AUTH_SOCK` or `IdentityAgent` on the remote box at that socket. Use `--ssh-socket` for
+a customized socket location.
+
+Unlike the restricted extra socket, the ssh socket lets any local process, including other users' on
+a shared machine, request signatures from your authentication keys. Only use it on a machine you do
+not share, and prefer keys that require a touch.
 
 ## Running in background
 
