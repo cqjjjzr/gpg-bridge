@@ -17,11 +17,17 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 #[command(version, about)]
 struct Args {
     /// Sets the listenning to bridge the extra socket
-    #[arg(long, value_name("ADDRESS"))]
-    extra: String,
+    #[arg(long, value_name("ADDRESS"), required_unless_present("ssh"))]
+    extra: Option<String>,
     /// Sets the path to gnupg extra socket optionaly
     #[arg(long, value_name("PATH"))]
     extra_socket: Option<String>,
+    /// Sets the listenning to bridge the ssh socket
+    #[arg(long, value_name("ADDRESS"))]
+    ssh: Option<String>,
+    /// Sets the path to gnupg ssh socket optionaly
+    #[arg(long, value_name("PATH"))]
+    ssh_socket: Option<String>,
     /// Appends logs to this file instead of stderr
     #[arg(long, value_name("PATH"))]
     log_file: Option<PathBuf>,
@@ -42,7 +48,15 @@ pub fn run() -> io::Result<()> {
     let res = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(bridge(args.extra, args.extra_socket));
+        .block_on(async {
+            let mut bridges = tokio::task::JoinSet::new();
+            bridges.spawn(bridge(args.extra, false, args.extra_socket));
+            bridges.spawn(bridge(args.ssh, true, args.ssh_socket));
+            while let Some(res) = bridges.join_next().await {
+                res??;
+            }
+            Ok(())
+        });
     if let (Err(e), Some(_)) = (&res, &args.log_file) {
         // gpg-bridgew has no stderr, make sure fatal errors reach the log file.
         error!("{}", e);
@@ -60,19 +74,25 @@ fn gpg_command(program: &str) -> Command {
 type Nonce = (u16, [u8; 16]);
 
 struct AgentMeta {
+    /// Bridges the ssh socket instead of the extra socket.
+    ssh: bool,
     path: Option<String>,
     args: Option<Nonce>,
 }
 
-async fn load_gpg_socket_path() -> io::Result<String> {
+async fn load_gpg_socket_path(ssh: bool) -> io::Result<String> {
     let output = gpg_command("gpgconf")
         .arg("--list-dirs")
-        .arg("agent-extra-socket")
+        .arg(if ssh {
+            "agent-ssh-socket"
+        } else {
+            "agent-extra-socket"
+        })
         .output()
         .await?;
     if !output.status.success() {
         return Err(io::Error::other(format!(
-            "failed to load extra socket: {:?}",
+            "failed to load socket path: {:?}",
             String::from_utf8_lossy(&output.stderr)
         )));
     }
@@ -126,19 +146,23 @@ async fn current_nonce(m: &mut AgentMeta) -> io::Result<Nonce> {
         return Ok(args);
     }
     if m.path.is_none() {
-        m.path = Some(load_gpg_socket_path().await?);
+        m.path = Some(load_gpg_socket_path(m.ssh).await?);
     }
     let args = load_port_nonce(m.path.as_ref().unwrap()).await?;
     m.args = Some(args);
     Ok(args)
 }
 
-/// Connects to the agent and waits for its greeting. The agent closes the connection without
-/// greeting when the nonce is stale, so a successful return means the nonce was accepted.
-async fn connect_agent((port, nonce): Nonce) -> io::Result<(TcpStream, Vec<u8>)> {
+/// Connects to the agent and, on the extra socket, waits for its greeting. The agent closes the
+/// connection without greeting when the nonce is stale, so a successful return means the nonce
+/// was accepted. The ssh socket never greets, its clients speak first.
+async fn connect_agent((port, nonce): Nonce, ssh: bool) -> io::Result<(TcpStream, Vec<u8>)> {
     let handshake = async {
         let mut agent = TcpStream::connect(("127.0.0.1", port)).await?;
         agent.write_all(&nonce).await?;
+        if ssh {
+            return Ok((agent, Vec::new()));
+        }
         let mut greeting = vec![0; 1024];
         let n = agent.read(&mut greeting).await?;
         if n == 0 {
@@ -156,8 +180,15 @@ async fn connect_agent((port, nonce): Nonce) -> io::Result<(TcpStream, Vec<u8>)>
 }
 
 async fn delegate(mut client: TcpStream, meta: Arc<Mutex<AgentMeta>>) -> io::Result<()> {
-    let args = current_nonce(&mut *meta.lock().await).await?;
-    let (mut agent, greeting) = match connect_agent(args).await {
+    let (args, ssh) = {
+        let mut m = meta.lock().await;
+        if m.ssh {
+            // No greeting tells a stale nonce apart here, so reload the socket file every time.
+            m.args = None;
+        }
+        (current_nonce(&mut m).await?, m.ssh)
+    };
+    let (mut agent, greeting) = match connect_agent(args, ssh).await {
         Ok(conn) => conn,
         Err(e) => {
             warn!("failed to connect to agent, retrying: {}", e);
@@ -171,7 +202,7 @@ async fn delegate(mut client: TcpStream, meta: Arc<Mutex<AgentMeta>>) -> io::Res
             }
             let args = current_nonce(&mut m).await?;
             drop(m);
-            connect_agent(args).await?
+            connect_agent(args, ssh).await?
         }
     };
     client.write_all(&greeting).await?;
@@ -195,10 +226,14 @@ async fn delegate(mut client: TcpStream, meta: Arc<Mutex<AgentMeta>>) -> io::Res
     Ok(())
 }
 
-/// A bridge that forwards all requests from a TCP address to gpg-agent extra socket on Windows.
+/// A bridge that forwards all requests from a TCP address to gpg-agent extra or ssh socket on
+/// Windows. Does nothing without an address.
 ///
 /// `to_path` should point to the path of gnupg UDS.
-async fn bridge(from_addr: String, to_path: Option<String>) -> io::Result<()> {
+async fn bridge(from_addr: Option<String>, ssh: bool, to_path: Option<String>) -> io::Result<()> {
+    let Some(from_addr) = from_addr else {
+        return Ok(());
+    };
     // Every client gets the agent's nonce injected, so never expose it beyond this machine.
     let addrs: Vec<_> = tokio::net::lookup_host(&from_addr).await?.collect();
     if let Some(addr) = addrs.iter().find(|a| !a.ip().is_loopback()) {
@@ -211,6 +246,7 @@ async fn bridge(from_addr: String, to_path: Option<String>) -> io::Result<()> {
     // Attempt to setup gpg-agent if it's not up yet.
     let _ = ping_gpg_agent().await;
     let meta = Arc::new(Mutex::new(AgentMeta {
+        ssh,
         path: to_path,
         args: None,
     }));
